@@ -249,8 +249,8 @@
           <input id="yandexFolderInput" type="text" value="disk:/Посты ВК/topic_direct" class="w-full px-3 py-2 rounded-xl border border-slate-300" />
         </div>
         <label class="inline-flex items-center gap-2 text-[11px] cursor-pointer">
-          <input id="yandexOverwriteInput" type="checkbox" checked class="rounded border-slate-300 text-amber-600" />
-          Перезаписывать файл (рекомендуется для photo_001.jpg–photo_100.jpg)
+          <input id="yandexOverwriteInput" type="checkbox" class="rounded border-slate-300 text-amber-600" />
+          Перезаписывать обычные файлы (для <code class="font-mono">photo_001.jpg</code>–<code class="font-mono">photo_100.jpg</code> перезапись включена автоматически)
         </label>
         <div id="yandexStatusBox" class="hidden rounded-xl px-3 py-2 text-[11px] font-semibold"></div>
       </div>
@@ -344,9 +344,7 @@
     }
 
     function buildFilename(offset = 0) {
-      if (state.botFilenameMode) return getBotPhotoName(offset);
-      const n = Math.max(1, Math.min(100, (Number(state.postNumber) || 1) + offset));
-      return `igosti-ufa-${state.topic}-style${state.styleId}-${String(n).padStart(3, "0")}.jpg`;
+      return getBotPhotoName(offset);
     }
 
     function syncTopicUI() {
@@ -630,38 +628,68 @@
       box.textContent = r.ok ? "Подключение успешно" : `Ошибка: ${r.status}`;
     };
 
-    async function uploadOne(blob, filename) {
-      const token = (localStorage.getItem(YD_KEYS.token) || "").trim();
-      if (!token) { document.getElementById("yandexSettingsBtn").click(); throw new Error("Нет токена"); }
-      const folder = TOPIC_CONFIG[state.topic].path;
-      await fetch(`https://cloud-api.yandex.net/v1/disk/resources?path=${encodeURIComponent(folder)}`, { method: "PUT", headers: { Authorization: `OAuth ${token}` } });
-      const target = `${folder}/${filename}`;
-      const overwrite = document.getElementById("yandexOverwriteInput").checked;
-      const upMeta = await fetch(`https://cloud-api.yandex.net/v1/disk/resources/upload?path=${encodeURIComponent(target)}&overwrite=${overwrite}`, { headers: { Authorization: `OAuth ${token}` } });
-      const data = await upMeta.json();
-      await fetch(data.href, { method: "PUT", body: blob });
+    async function ensureYandexFolder(token, folder) {
+      const r = await fetch(`https://cloud-api.yandex.net/v1/disk/resources?path=${encodeURIComponent(folder)}`, {
+        method: "PUT",
+        headers: { Authorization: `OAuth ${token}` }
+      });
+      if (r.status === 401) throw new Error("AUTH_401");
+    }
+
+    async function uploadBlobToYandexDisk(blob, fileName, cfg) {
+      await ensureYandexFolder(cfg.token, cfg.folder);
+      const isBotName = /^photo_\d{3}\.jpg$/i.test(fileName);
+      const overwriteFlag = cfg.overwrite || isBotName;
+      const target = `${cfg.folder}/${fileName}`;
+      const mr = await fetch(
+        `https://cloud-api.yandex.net/v1/disk/resources/upload?path=${encodeURIComponent(target)}&overwrite=${overwriteFlag ? "true" : "false"}`,
+        { headers: { Authorization: `OAuth ${cfg.token}` } }
+      );
+      if (mr.status === 401) throw new Error("AUTH_401");
+      if (!mr.ok) throw new Error(`Ошибка ссылки загрузки (код ${mr.status})`);
+      const meta = await mr.json();
+      const pr = await fetch(meta.href, { method: "PUT", body: blob });
+      if (!pr.ok && pr.status !== 201 && pr.status !== 202) throw new Error(`Ошибка загрузки (код ${pr.status})`);
       return target;
     }
 
+    async function uploadOne(blob, filename) {
+      const token = (localStorage.getItem(YD_KEYS.token) || "").trim();
+      if (!token) { document.getElementById("yandexSettingsBtn").click(); throw new Error("Нет токена"); }
+      const folder = (document.getElementById("yandexFolderInput").value || "").trim() || TOPIC_CONFIG[state.topic].path;
+      const overwrite = document.getElementById("yandexOverwriteInput").checked;
+      return uploadBlobToYandexDisk(blob, filename, { token, folder, overwrite });
+    }
+
     document.getElementById("yandexSaveBtn").onclick = async () => {
-      const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
-      const target = await uploadOne(blob, buildFilename(0));
-      showToast(`Загружено: ${target}`);
+      try {
+        const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+        const target = await uploadOne(blob, buildFilename(0));
+        showToast(`Загружено: ${target}`);
+      } catch (err) {
+        showToast(`Ошибка: ${err.message}`);
+      }
     };
 
     document.getElementById("yandexSaveAllBtn").onclick = async () => {
       const orig = state.photoImg;
       let ok = 0;
-      for (let i = 0; i < state.photos.length; i++) {
-        state.photoImg = state.photos[i].img;
-        if (document.getElementById("autoRotateText").checked) selectText(i);
+      try {
+        for (let i = 0; i < state.photos.length; i++) {
+          state.photoImg = state.photos[i].img;
+          if (document.getElementById("autoRotateText").checked) selectText(i);
+          render();
+          const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+          await uploadOne(blob, buildFilename(i));
+          ok++;
+        }
+        showToast(`Загружено на Диск: ${ok}/${state.photos.length}`);
+      } catch (err) {
+        showToast(`Ошибка (${ok}/${state.photos.length}): ${err.message}`);
+      } finally {
+        state.photoImg = orig;
         render();
-        const blob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
-        await uploadOne(blob, buildFilename(i));
-        ok++;
       }
-      state.photoImg = orig; render();
-      showToast(`Загружено на Диск: ${ok}/${state.photos.length}`);
     };
 
     syncTopicUI();
